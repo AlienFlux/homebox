@@ -1,0 +1,116 @@
+---
+title: Printing to a Network Label Printer (Brother P-touch, etc.)
+---
+
+Homebox can send the labels it generates for items, locations, and asset IDs straight to a printer instead
+of (or in addition to) printing them from the browser. This is done through the "Server Print" button, which
+runs a command you configure on the server. This guide walks through wiring that up to a network-attached
+Brother P-touch printer (e.g. the **PT-P900NW / PT-P950NW**), but the same approach works for any printer
+that accepts a raw image and can be reached over the network.
+
+> [!NOTE]
+> This is not Brother-specific functionality built into Homebox. It uses the generic `HBOX_LABEL_MAKER_PRINT_COMMAND`
+> hook described in [Configuration](/en/quick-start/configure/) to shell out to a print tool of your choice. Homebox
+> itself only generates the label image (PNG) and hands it to that command.
+
+## How it works
+
+1. You click the printer icon on an item, location, or asset page and choose **Server Print**.
+2. Homebox renders a PNG label (QR code + title + description) using the `HBOX_LABEL_MAKER_*` settings.
+3. Homebox runs the command in `HBOX_LABEL_MAKER_PRINT_COMMAND`, substituting `{{.FileName}}` with the path to
+   that PNG.
+4. Whatever that command does — send the file to a CUPS queue, a Python script, a raw socket, etc. — is up to you.
+
+The "Server Print" button only appears once `HBOX_LABEL_MAKER_PRINT_COMMAND` is set to a non-empty value.
+
+## Option A: CUPS with Brother's official Linux driver (recommended)
+
+Brother publishes an official LPR/CUPS driver for the PT-P900W/PT-P900NW/PT-P950NW family, so this is the
+lowest-risk route since Brother's own driver handles the raster protocol, DPI, and tape-length scaling for you.
+
+1. **Set up a CUPS queue for the printer.** This can be on the same host/container that runs Homebox, or on
+   any other machine on your network (e.g. a Raspberry Pi acting as a small print server) — CUPS clients can
+   submit jobs to a remote CUPS server.
+   - Download the LPR driver + CUPS wrapper for your model from Brother's support site and install them
+     (`dpkg -i` / `rpm -i`, or build from source on other distros).
+   - Add the printer via the CUPS web UI (`http://<cups-host>:631/printers`) using the printer's IP address,
+     and give the queue a short name, e.g. `PTP900NW`.
+   - Run `lpoptions -p PTP900NW -l` to see the driver's options (tape/media size, cut behavior, etc.) and set
+     sensible defaults for your tape width with `lpadmin -p PTP900NW -o <option>=<value>`.
+   - Print a test page from the CUPS UI to confirm the printer responds before wiring it into Homebox.
+
+2. **Make sure Homebox's container can reach that CUPS queue.** The stock Homebox image is a minimal Alpine
+   image and doesn't include CUPS client tools, so add them in a small custom image:
+
+   ```dockerfile
+   FROM ghcr.io/sysadminsmedia/homebox:latest
+   RUN apk add --no-cache cups-client
+   ```
+
+   Build and use this image in place of the stock one in your `docker-compose.yml`.
+
+3. **Point Homebox at the queue.** If CUPS is running on the same host as Homebox:
+
+   ```
+   HBOX_LABEL_MAKER_PRINT_COMMAND=lp -d PTP900NW {{.FileName}}
+   ```
+
+   If CUPS is running elsewhere on the network, target it with `-h`:
+
+   ```
+   HBOX_LABEL_MAKER_PRINT_COMMAND=lp -h cups-server.local:631 -d PTP900NW {{.FileName}}
+   ```
+
+## Option B: Print directly over the network, no CUPS
+
+The PT-P900W/PT-P900NW/PT-P950NW also accept raw jobs on TCP port 9100 and can be driven without a CUPS
+server using [`ptouch`](https://pypi.org/project/ptouch/), a community Python library/CLI that talks to these
+printers directly over the network (`--host <ip>`) and takes an arbitrary image as input.
+
+1. Add Python and the package to a custom image:
+
+   ```dockerfile
+   FROM ghcr.io/sysadminsmedia/homebox:latest
+   RUN apk add --no-cache python3 py3-pip && \
+       pip install --no-cache-dir --break-system-packages ptouch
+   ```
+
+2. Configure the print command with your printer's IP, model, and tape width:
+
+   ```
+   HBOX_LABEL_MAKER_PRINT_COMMAND=ptouch --image {{.FileName}} --host 192.168.1.50 --printer P900W --tape-width 24
+   ```
+
+   (Use `P950NW` for that model.) Run `ptouch --help` inside the container to see all available flags
+   (margins, high-resolution mode, cut behavior, etc.).
+
+This route has a smaller footprint than a full CUPS driver but is maintained outside of Brother and Homebox,
+so treat it as best-effort — print a few test labels after setup and adjust as needed.
+
+## Sizing labels for continuous tape
+
+Homebox renders labels as a fixed-width, variable-height PNG at 72 DPI: `HBOX_LABEL_MAKER_WIDTH` is the fixed
+dimension and (with `HBOX_LABEL_MAKER_DYNAMIC_LENGTH=true`, the default) the height grows to fit the title,
+description, and QR code. Whatever tool you use in `HBOX_LABEL_MAKER_PRINT_COMMAND` then scales that PNG to
+fit the physical tape.
+
+Because that final scaling is done by your print tool (CUPS driver or `ptouch`), not by Homebox, there isn't a
+single "correct" pixel size to give you — it depends on your tape width and the tool's scaling behavior.
+Start from the defaults (`WIDTH=526`, `HEIGHT=200`, `MARGIN=32`, `PADDING=32`, `FONT_SIZE=32`), print a test
+label, and adjust:
+
+- If text looks cramped or wraps awkwardly, increase `HBOX_LABEL_MAKER_WIDTH` (more horizontal room) or reduce
+  `HBOX_LABEL_MAKER_FONT_SIZE`.
+- If the printed label is too long for comfort on narrow tape, reduce `HBOX_LABEL_MAKER_WIDTH`.
+- `HBOX_LABEL_MAKER_MARGIN` and `HBOX_LABEL_MAKER_PADDING` should shrink roughly in proportion to `WIDTH` —
+  the defaults (32px) are tuned for the default 526px width.
+
+## Troubleshooting
+
+- **No "Server Print" button:** `HBOX_LABEL_MAKER_PRINT_COMMAND` isn't set (or is empty) — check
+  `GET /api/v1/status`, `labelPrinting` should be `true`.
+- **Button appears but nothing prints:** check the Homebox server logs; `PrintLabel` returns the combined
+  output of the failed command as the error.
+- **Printer unreachable:** confirm the Homebox container can route to the printer's IP — if Homebox runs in
+  Docker with its own network, you may need `network_mode: host` or an explicit route, since printers are
+  almost always on the LAN, not reachable via a container's default bridge network.
